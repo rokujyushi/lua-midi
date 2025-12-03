@@ -1,3 +1,97 @@
+local bitLib = _G.bit
+if not bitLib then
+  local ok, lib = pcall(require, "bit")
+  if ok and lib then
+    bitLib = lib
+  end
+end
+
+if not bitLib then
+  local ok, lib = pcall(require, "bit32")
+  if ok and lib then
+    bitLib = {
+      band = function(a, b)
+        return lib.band(a, b)
+      end,
+      bor = function(a, b)
+        return lib.bor(a, b)
+      end,
+      lshift = function(a, b)
+        return lib.lshift(a, b)
+      end
+    }
+  end
+end
+
+if not bitLib or not (bitLib.band and bitLib.bor and bitLib.lshift) then
+  local function fallbackBand(a, b)
+    local result = 0
+    local bitValue = 1
+    while a ~= 0 or b ~= 0 do
+      if a % 2 == 1 and b % 2 == 1 then
+        result = result + bitValue
+      end
+      a = math.floor(a / 2)
+      b = math.floor(b / 2)
+      bitValue = bitValue * 2
+    end
+    return result
+  end
+
+  local function fallbackBor(a, b)
+    local result = 0
+    local bitValue = 1
+    while a ~= 0 or b ~= 0 do
+      if a % 2 == 1 or b % 2 == 1 then
+        result = result + bitValue
+      end
+      a = math.floor(a / 2)
+      b = math.floor(b / 2)
+      bitValue = bitValue * 2
+    end
+    return result
+  end
+
+  local function fallbackLshift(a, b)
+    return math.floor(a) * 2 ^ math.floor(b)
+  end
+
+  bitLib = {
+    band = fallbackBand,
+    bor = fallbackBor,
+    lshift = fallbackLshift
+  }
+end
+
+local band = bitLib.band
+local bor = bitLib.bor
+local lshift = bitLib.lshift
+
+local function readDataByte(stream)
+  return assert(stream:read(1), "missing data byte"):byte()
+end
+
+local function firstAndNextByte(stream, fb)
+  return fb:byte(), readDataByte(stream)
+end
+
+local function bytesToIntBE(data, startIdx, byteCount)
+  local result = 0
+  for i = 0, byteCount - 1 do
+    local byte = data:byte(startIdx + i)
+    assert(byte, "missing byte data")
+    result = result * 256 + byte
+  end
+  return result
+end
+
+local function toSignedByte(byte)
+  if byte >= 0x80 then
+    return byte - 0x100
+  end
+  return byte
+end
+
 ---Reads exactly count bytes from the given stream, raising an error if it can't.
 ---@param stream file* The stream to read from.
 ---@param count integer The count of bytes to read.
@@ -19,8 +113,8 @@ local function readVLQ(stream)
   local length = 0
   repeat
     local byte = assert(stream:read(1), "incomplete or missing variable length quantity"):byte()
-    value = value << 7
-    value = value | byte & 0x7F
+    value = lshift(value, 7)
+    value = bor(value, band(byte, 0x7F))
     length = length + 1
   until byte < 0x80
   return value, length
@@ -28,22 +122,22 @@ end
 
 local midiEvent = {
   [0x80] = function(stream, callback, channel, fb)
-    local key, velocity = ("I1I1"):unpack(fb .. stream:read(1))
+    local key, velocity = firstAndNextByte(stream, fb)
     callback("noteOff", channel, key, velocity / 0x7F)
     return 2
   end,
   [0x90] = function(stream, callback, channel, fb)
-    local key, velocity = ("I1I1"):unpack(fb .. stream:read(1))
+    local key, velocity = firstAndNextByte(stream, fb)
     callback("noteOn", channel, key, velocity / 0x7F)
     return 2
   end,
   [0xA0] = function(stream, callback, channel, fb)
-    local key, pressure = ("I1I1"):unpack(fb .. stream:read(1))
+    local key, pressure = firstAndNextByte(stream, fb)
     callback("keyPressure", channel, key, pressure / 0x7F)
     return 2
   end,
   [0xB0] = function(stream, callback, channel, fb)
-    local number, value = ("I1I1"):unpack(fb .. stream:read(1))
+    local number, value = firstAndNextByte(stream, fb)
     if number < 120 then
       callback("controller", channel, number, value)
     else
@@ -62,8 +156,8 @@ local midiEvent = {
     return 1
   end,
   [0xE0] = function(stream, callback, channel, fb)
-    local lsb, msb = ("I1I1"):unpack(fb .. stream:read(1))
-    callback("pitch", channel, (lsb | msb << 7) / 0x2000 - 1)
+    local lsb, msb = firstAndNextByte(stream, fb)
+    callback("pitch", channel, (bor(lsb, lshift(msb, 7))) / 0x2000 - 1)
     return 2
   end
 }
@@ -105,17 +199,21 @@ local metaEvents = {
   [0x20] = makeForwarder("channelPrefix"),
   [0x2F] = makeForwarder("endOfTrack"),
   [0x51] = function(data, callback)
-    local rawTempo = (">I3"):unpack(data)
+    local rawTempo = bytesToIntBE(data, 1, 3)
     callback("setTempo", 6e7 / rawTempo)
   end,
   [0x54] = makeForwarder("smpteOffset"),
   [0x58] = function(data, callback)
-    local numerator, denominator, metronome, dotted = (">I1I1I1I1"):unpack(data)
-    callback("timeSignature", numerator, 1 << denominator, metronome, dotted)
+    local numerator, denominator, metronome, dotted = data:byte(1, 4)
+    assert(numerator and denominator and metronome and dotted, "invalid time signature meta event")
+    callback("timeSignature", numerator, lshift(1, denominator), metronome, dotted)
   end,
   [0x59] = function(data, callback)
-    local count, minor = (">I1I1"):unpack(data)
-    callback("keySignature", math.abs(count), count < 0 and "flat" or count > 0 and "sharp" or "C", minor == 0 and "major" or "minor")
+    local rawCount, rawMinor = data:byte(1, 2)
+    assert(rawCount and rawMinor, "invalid key signature meta event")
+    local count = toSignedByte(rawCount)
+    local scale = rawMinor == 0 and "major" or "minor"
+    callback("keySignature", math.abs(count), count < 0 and "flat" or count > 0 and "sharp" or "C", scale)
   end,
   [0x7F] = makeForwarder("sequenceEvent")
 }
@@ -143,10 +241,12 @@ end
 local function readChunkInfo(stream)
   local chunkInfo = stream:read(8)
   if not chunkInfo then
-    return false
+    return nil
   end
   assert(#chunkInfo == 8, "incomplete chunk info")
-  return (">c4I4"):unpack(chunkInfo)
+  local chunkType = chunkInfo:sub(1, 4)
+  local chunkLength = bytesToIntBE(chunkInfo, 5, 4)
+  return chunkType, chunkLength
 end
 
 ---Reads the content in a header chunk of a midi file.
@@ -158,7 +258,9 @@ end
 local function readHeader(stream, callback, chunkLength)
   local header = read(stream, chunkLength)
   assert(header and #header == 6, "incomplete or missing header")
-  local format, tracks, division = (">I2I2I2"):unpack(header)
+  local format = bytesToIntBE(header, 1, 2)
+  local tracks = bytesToIntBE(header, 3, 2)
+  local division = bytesToIntBE(header, 5, 2)
   callback("header", format, tracks, division)
   return format, tracks
 end
@@ -184,7 +286,7 @@ local function processEvent(stream, callback, runningStatus)
 
 
   if status >= 0x80 and status < 0xF0 then
-    length = length + midiEvent[status & 0xF0](stream, callback, (status & 0x0F) + 1, firstByte)
+    length = length + midiEvent[band(status, 0xF0)](stream, callback, band(status, 0x0F) + 1, firstByte)
   elseif status == 0xF0 then
     length = length + sysexEvent(stream, callback, firstByte)
   elseif status == 0xF2 then
@@ -229,7 +331,7 @@ end
 ---@param onlyTrack? integer If specified, only this single track (one-based) will be processed.
 ---@return integer tracks Returns the total number of tracks in the midi file.
 local function process(stream, callback, onlyHeader, onlyTrack)
-  callback = callback or function() end
+  callback = callback or function(...) end
 
   local format, tracks
   local track = 0
@@ -264,7 +366,7 @@ local function process(stream, callback, onlyHeader, onlyTrack)
         stream:seek("cur", chunkLength)
       end
     else
-      local data = read(chunkLength)
+      local data = read(stream, chunkLength)
       callback("unknownChunk", chunkType, data)
     end
   end
